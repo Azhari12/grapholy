@@ -3,8 +3,8 @@
 Templates: apps/docgen/templates/
 - default.docx — generic template (auto-generated if absent)
 - rsud.docx — template RSUD Arifin Achmad (STATIC FILE, edit langsung di Word;
-  tidak auto-generate agar edit user tidak tertimpa. Build manual via
-  _build_rsud_template() kalau perlu re-create dari awal.)
+  tidak auto-generate agar edit user tidak tertimpa. Build ulang dari
+  nol via `python src/rsud_template.py`.)
 
 Placeholders: {{ nama }}, {{ nip }}, {{ periode }}, {{ latarBelakang }}, dll.
 """
@@ -33,14 +33,22 @@ def ensure_template_exists(template_name: str = "default") -> Path:
         if not RSUD_TEMPLATE_PATH.exists():
             raise GenerationError(
                 f"Template rsud.docx not found at {RSUD_TEMPLATE_PATH}. "
-                "This is a static file — restore it from git or rebuild manually "
-                "via _build_rsud_template()."
+                "This is a static file — restore it from git or rebuild via "
+                "`python src/rsud_template.py`."
             )
         return RSUD_TEMPLATE_PATH
     # default
     if not TEMPLATE_PATH.exists():
         _build_default_template(TEMPLATE_PATH)
     return TEMPLATE_PATH
+
+
+def _join_id(items: list[str]) -> str:
+    """['A','B','C'] → 'A, B, dan C' (gaya daftar Bahasa Indonesia)."""
+    items = [i for i in items if i]
+    if len(items) <= 2:
+        return " dan ".join(items)
+    return ", ".join(items[:-1]) + ", dan " + items[-1]
 
 
 def render_docx(context: dict, template_name: str = "default") -> Response:
@@ -88,7 +96,7 @@ def render_docx(context: dict, template_name: str = "default") -> Response:
     ]
     ctx["ringkasanPenutupPembuka"] = (
         f"Selama periode {periode}, telah dilaksanakan kegiatan pengembangan "
-        f"sistem informasi pada proyek {', '.join(project_names)}. "
+        f"sistem informasi pada proyek {_join_id(project_names)}. "
         f"Berikut adalah ringkasan pekerjaan yang telah diselesaikan:"
     )
     # alias: latarBelakang dari latar_belakang
@@ -97,7 +105,8 @@ def render_docx(context: dict, template_name: str = "default") -> Response:
 
     try:
         tpl = DocxTemplate(str(tpl_path))
-        tpl.render(ctx)
+        # autoescape: teks AI bisa mengandung & < > yang merusak XML docx
+        tpl.render(ctx, autoescape=True)
         docx = tpl.docx
 
         # Isi bagian list MANUAL (cari marker paragraf, sisipkan setelahnya)
@@ -105,7 +114,9 @@ def render_docx(context: dict, template_name: str = "default") -> Response:
             _fill_ruang_lingkup(docx, ctx.get("ruang_lingkup", []))
             _fill_ringkasan_per_project(docx, ctx.get("ringkasan_per_project", []))
             _fill_ringkasan_penutup(docx, ctx.get("ringkasan_penutup", []))
-            _fill_tabel_aktivitas(docx, ctx.get("aktivitas", ctx.get("aktivitas_table", [])))
+            aktivitas = ctx.get("aktivitas") or ctx.get("aktivitas_table") or []
+            _fill_tabel_statistik(docx, aktivitas)
+            _fill_tabel_aktivitas(docx, aktivitas)
 
         import io
         out = io.BytesIO()
@@ -129,6 +140,24 @@ def _find_paragraph_index(docx, predicate):
     return -1
 
 
+def _find_anchor(docx, marker: str, fallback=None):
+    """Paragraf marker "[[NAMA]]" (template baru) atau anchor lama via predicate.
+    Return (paragraf, is_marker) atau (None, False)."""
+    idx = _find_paragraph_index(docx, lambda t: t.strip() == f"[[{marker}]]")
+    if idx >= 0:
+        return docx.paragraphs[idx], True
+    if fallback is not None:
+        idx = _find_paragraph_index(docx, fallback)
+        if idx >= 0:
+            return docx.paragraphs[idx], False
+    return None, False
+
+
+def _remove_paragraph(paragraph) -> None:
+    el = paragraph._p
+    el.getparent().remove(el)
+
+
 def _insert_paragraph_after(paragraph, text="", style=None):
     """Sisipkan paragraf baru setelah paragraf yang diberikan. Return paragraf baru."""
     from docx.oxml import OxmlElement
@@ -137,91 +166,194 @@ def _insert_paragraph_after(paragraph, text="", style=None):
     new_p = OxmlElement("w:p")
     paragraph._p.addnext(new_p)
     new_para = Paragraph(new_p, paragraph._parent)
-    if text:
-        new_para.add_run(text)
     if style:
         try:
             new_para.style = style
         except Exception:
             pass
+    if text:
+        new_para.add_run(text)
     return new_para
 
 
+def _split_label(text: str, seps=(": ", " — ", " – ", " - ")) -> tuple[str, str]:
+    """Pisah 'Label: isi' → ('Label:', ' isi') agar label bisa ditebalkan.
+    Hanya kalau label pendek (≤ 80 char); selain itu kembalikan ('', text)."""
+    for sep in seps:
+        i = text.find(sep)
+        if 0 < i <= 80:
+            keep = ":" if sep == ": " else ""
+            return text[:i] + keep, text[i + len(keep):]
+    return "", text
+
+
+class _Cursor:
+    """Penyisip berurutan: tiap add() ditaruh SETELAH elemen terakhir yang disisipkan."""
+
+    def __init__(self, anchor):
+        self.last = anchor
+
+    def add(self, text="", style=None, bold_label=False, justify=False):
+        p = _insert_paragraph_after(self.last, "", style)
+        label, rest = _split_label(text) if bold_label else ("", text)
+        if label:
+            p.add_run(label).bold = True
+        if rest:
+            p.add_run(rest)
+        if justify:
+            from docx.enum.text import WD_ALIGN_PARAGRAPH
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        self.last = p
+        return p
+
+
+def _bullet_list(docx, marker: str, items: list, fallback=None) -> None:
+    anchor, is_marker = _find_anchor(docx, marker, fallback)
+    if anchor is None:
+        return
+    cur = _Cursor(anchor)
+    for item in items:
+        if str(item).strip():
+            cur.add(str(item).strip(), style="List Bullet", bold_label=True)
+    if is_marker:
+        _remove_paragraph(anchor)
+
+
 def _fill_ruang_lingkup(docx, items: list) -> None:
-    """Isi bullet ruang lingkup setelah paragraf 'meliputi:'."""
-    if not items:
-        return
-    idx = _find_paragraph_index(
-        docx, lambda t: "meliputi:" in t.lower() or "meliputi" in t.lower()
-    )
-    if idx < 0:
-        return
-    anchor = docx.paragraphs[idx]
-    # sisipkan bullet setelah anchor, urutan terbalik karena addnext
-    for item in reversed(items):
-        _insert_paragraph_after(anchor, item, style="List Bullet")
-
-
-def _fill_ringkasan_per_project(docx, projects: list) -> None:
-    """Isi BAB II: heading + 3 bullet (narasi/fitur/perbaikan) per proyek.
-    Sisipkan setelah paragraf 'Berikut adalah ringkasan'."""
-    if not projects:
-        return
-    idx = _find_paragraph_index(
-        docx, lambda t: "berikut adalah ringkasan" in t.lower()
-    )
-    if idx < 0:
-        return
-    anchor = docx.paragraphs[idx]
-    # balik urutan karena addnext menambah di atas
-    for p in reversed(projects):
-        # 3 bullet dulu (urutan terbalik: perbaikan, fitur, narasi)
-        if p.get("perbaikan"):
-            _insert_paragraph_after(anchor, p["perbaikan"], style="List Bullet")
-        if p.get("fitur"):
-            _insert_paragraph_after(anchor, p["fitur"], style="List Bullet")
-        if p.get("narasi"):
-            _insert_paragraph_after(anchor, p["narasi"], style="List Bullet")
-        # heading proyek
-        _insert_paragraph_after(anchor, p.get("project", ""), style="Heading 2")
+    """Bullet ruang lingkup (1 per proyek) setelah paragraf '... meliputi:'."""
+    _bullet_list(docx, "RUANG_LINGKUP", items,
+                 fallback=lambda t: t.rstrip().lower().endswith("meliputi:"))
 
 
 def _fill_ringkasan_penutup(docx, items: list) -> None:
-    """Isi BAB IV 4.1 Ringkasan: bullet per proyek. Sisipkan setelah paragraf
-    pembuka ('telah dilaksanakan ... Berikut adalah ringkasan')."""
-    if not items:
+    """BAB IV 4.1: bullet per proyek setelah paragraf pembuka."""
+    _bullet_list(docx, "RINGKASAN_PENUTUP", items,
+                 fallback=lambda t: "berikut adalah ringkasan pekerjaan" in t.lower())
+
+
+def _fill_ringkasan_per_project(docx, projects: list) -> None:
+    """BAB II: per proyek → sub-judul bernomor (2.N), narasi (paragraf), lalu
+    bullet 'Fitur yang diselesaikan' & 'Perbaikan teknis' dengan label tebal."""
+    anchor, is_marker = _find_anchor(
+        docx, "RINGKASAN_PROJECT",
+        fallback=lambda t: "berikut adalah ringkasan kegiatan" in t.lower())
+    if anchor is None:
         return
-    # cari paragraf pembuka (anchor untuk bullet)
-    idx = _find_paragraph_index(
-        docx, lambda t: "berikut adalah ringkasan pekerjaan" in t.lower()
-    )
-    if idx < 0:
-        # fallback: cari heading 4.1
-        idx = _find_paragraph_index(docx, lambda t: "4.1" in t and "ringkasan" in t.lower())
-    if idx < 0:
-        return
-    anchor = docx.paragraphs[idx]
-    for item in reversed(items):
-        _insert_paragraph_after(anchor, item, style="List Bullet")
+    cur = _Cursor(anchor)
+    for n, p in enumerate(projects, start=1):
+        name = (p.get("project") or "").strip()
+        cur.add(f"2.{n}  {name}" if is_marker else name, style="Heading 2")
+        narasi = (p.get("narasi") or p.get("ringkasan") or "").strip()
+        if narasi:
+            cur.add(narasi, style="Body Text", justify=True)
+        for key in ("fitur", "perbaikan"):
+            val = (p.get(key) or "").strip()
+            if val:
+                cur.add(val, style="List Bullet", bold_label=True)
+    if is_marker:
+        _remove_paragraph(anchor)
+
+
+def _header_cols(table) -> list[str]:
+    return [c.text.strip().lower() for c in table.rows[0].cells]
+
+
+def _col(cols: list[str], *names: str):
+    for i, c in enumerate(cols):
+        if c in names:
+            return i
+    return None
+
+
+def _find_table(docx, predicate):
+    for table in docx.tables:
+        if table.rows and predicate(_header_cols(table)):
+            return table
+    return None
+
+
+def _group_by_project(aktivitas: list) -> list[tuple[str, list[str]]]:
+    """Kelompokkan aktivitas per proyek, urutan proyek = kemunculan pertama."""
+    groups: dict[str, list[str]] = {}
+    for row in aktivitas:
+        proj = str(row.get("project", "")).strip() or "-"
+        groups.setdefault(proj, []).append(str(row.get("aktivitas", "")).strip())
+    return list(groups.items())
+
+
+def _clear_body_rows(table) -> None:
+    while len(table.rows) > 1:
+        table._tbl.remove(table.rows[1]._tr)
 
 
 def _fill_tabel_aktivitas(docx, aktivitas: list) -> None:
-    """Isi tabel aktivitas 2-kolom (Project|Aktivitas) — cari tabel, hapus baris
-    template, tambah baris per item."""
-    if not aktivitas:
+    """Tabel rincian (No | Proyek | Aktivitas, atau 2 kolom lama Project | Aktivitas).
+    Baris dikelompokkan per proyek; sel proyek di-merge vertikal & latar
+    selang-seling per kelompok agar mudah dibaca."""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH as J
+    from docx_style import ZEBRA, cell_shading, cell_valign, row_cant_split, set_cell_text
+
+    table = _find_table(docx, lambda h: "aktivitas" in h)
+    if table is None or not aktivitas:
         return
-    for table in docx.tables:
-        if len(table.columns) != 2:
-            continue
-        header = [c.text.strip().lower() for c in table.rows[0].cells]
-        if "project" in header[0] or "aktivitas" in header[1]:
-            while len(table.rows) > 1:
-                table._tbl.remove(table.rows[1]._tr)
-            for row_data in aktivitas:
-                row = table.add_row()
-                row.cells[0].text = str(row_data.get("project", ""))
-                row.cells[1].text = str(row_data.get("aktivitas", ""))
-            break
+    cols = _header_cols(table)
+    i_no = _col(cols, "no", "no.")
+    i_proj = _col(cols, "project", "proyek")
+    i_akt = _col(cols, "aktivitas")
+    _clear_body_rows(table)
+
+    no = 0
+    for g, (project, items) in enumerate(_group_by_project(aktivitas)):
+        first_row = len(table.rows)
+        for k, text in enumerate(items):
+            no += 1
+            row = table.add_row()
+            row_cant_split(row)
+            if i_no is not None:
+                set_cell_text(row.cells[i_no], str(no), align=J.CENTER)
+            if i_proj is not None:
+                set_cell_text(row.cells[i_proj], project if k == 0 else "", bold=True)
+            set_cell_text(row.cells[i_akt], text)
+            if g % 2 == 1:
+                for c in row.cells:
+                    cell_shading(c, ZEBRA)
+        if i_proj is not None:
+            last_row = len(table.rows) - 1
+            merged = table.cell(first_row, i_proj)
+            if last_row > first_row:
+                merged = merged.merge(table.cell(last_row, i_proj))
+            cell_valign(merged, "top")
+
+
+def _fill_tabel_statistik(docx, aktivitas: list) -> None:
+    """Tabel ringkas jumlah aktivitas per proyek + baris total."""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH as J
+    from docx_style import ZEBRA, cell_shading, row_cant_split, set_cell_text
+
+    table = _find_table(docx, lambda h: "jumlah aktivitas" in h)
+    if table is None:
+        return
+    cols = _header_cols(table)
+    i_no = _col(cols, "no", "no.")
+    i_proj = _col(cols, "project", "proyek")
+    i_jml = _col(cols, "jumlah aktivitas")
+    _clear_body_rows(table)
+    groups = _group_by_project(aktivitas)
+    for n, (project, items) in enumerate(groups, start=1):
+        row = table.add_row()
+        row_cant_split(row)
+        if i_no is not None:
+            set_cell_text(row.cells[i_no], str(n), align=J.CENTER)
+        if i_proj is not None:
+            set_cell_text(row.cells[i_proj], project)
+        set_cell_text(row.cells[i_jml], str(len(items)), align=J.CENTER)
+    row = table.add_row()
+    row_cant_split(row)
+    label_cell = row.cells[i_proj] if i_proj is not None else row.cells[0]
+    set_cell_text(label_cell, "Total", bold=True)
+    set_cell_text(row.cells[i_jml], str(sum(len(i) for _, i in groups)), bold=True, align=J.CENTER)
+    for c in row.cells:
+        cell_shading(c, ZEBRA)
 
 
 def parse_reference_doc(path_str: str) -> dict:
@@ -256,17 +388,21 @@ def parse_reference_doc(path_str: str) -> dict:
             ringkasan.append(t)
 
     # ekstrak tabel aktivitas (tabel 2 kolom, ada header "Project"/"Aktivitas")
+    # (2 kolom lama "Project | Aktivitas" atau 3 kolom baru "No | Proyek | Aktivitas";
+    #  sel proyek yang di-merge vertikal → pakai nama proyek terakhir yang terisi)
     tabel_contoh = []
-    for table in doc.tables:
-        if len(table.columns) != 2:
-            continue
-        header = [c.text.strip().lower() for c in table.rows[0].cells]
-        if "project" in header[0] or "aktivitas" in header[1]:
-            for row in table.rows[1:]:
-                cells = [c.text.strip() for c in row.cells]
-                if cells[0] and cells[1]:
-                    tabel_contoh.append({"project": cells[0], "aktivitas": cells[1]})
-            break
+    table = _find_table(doc, lambda h: "aktivitas" in h)
+    if table is not None:
+        cols = _header_cols(table)
+        i_proj = _col(cols, "project", "proyek")
+        i_akt = _col(cols, "aktivitas")
+        current = ""
+        for row in table.rows[1:]:
+            cells = [c.text.strip() for c in row.cells]
+            if i_proj is not None and cells[i_proj]:
+                current = cells[i_proj]
+            if current and cells[i_akt]:
+                tabel_contoh.append({"project": current, "aktivitas": cells[i_akt]})
 
     # full text untuk konteks penuh
     full_text = "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
@@ -371,105 +507,5 @@ def _build_default_template(path: Path) -> None:
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     p.add_run("NIP. {{ nip_kepala }}")
-
-    doc.save(str(path))
-
-
-def _build_rsud_template(path: Path) -> None:
-    """Create rsud.docx template — meniru struktur Laporan-Bulanan-September-2026.docx.
-
-    Struktur: Header tabel → BAB I PENDAHULUAN (latar belakang/tujuan/ruang lingkup)
-    → BAB II RINGKASAN (heading + 3 bullet per proyek) → BAB III LAPORAN BULANAN
-    (tabel aktivitas + rangkuman) → BAB IV PENUTUP (bullet per proyek) → TTD.
-
-    Placeholder sederhana (di-render DocxTemplate). Bagian list diisi MANUAL
-    oleh render_docx() setelah render, berdasarkan anchor paragraf.
-    """
-    from docx import Document
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.shared import Pt, Inches
-    from docx.enum.table import WD_TABLE_ALIGNMENT
-
-    doc = Document()
-
-    # --- Header (tabel 1x1, meniru dokumen asli) ---
-    header_table = doc.add_table(rows=1, cols=1)
-    header_table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    cell = header_table.rows[0].cells[0]
-    p = cell.paragraphs[0]
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = p.add_run("L A P O R A N   B U L A N A N")
-    r.bold = True
-    r.font.size = Pt(14)
-    p2 = cell.add_paragraph()
-    p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p2.add_run("Laporan Kegiatan Pengembangan Sistem").italic = True
-    p3 = cell.add_paragraph()
-    p3.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p3.add_run("Periode: {{ periode }}")
-
-    doc.add_paragraph()
-
-    # --- BAB I PENDAHULUAN ---
-    doc.add_heading("BAB I  PENDAHULUAN", level=1)
-    doc.add_heading("1.1  Latar Belakang", level=2)
-    doc.add_paragraph("{{ latarBelakang }}")
-    doc.add_heading("1.2  Tujuan", level=2)
-    for t in [
-        "Melaporkan progres kegiatan pengembangan sistem secara berkala (per bulan).",
-        "Mendokumentasikan setiap pekerjaan yang telah diselesaikan di setiap proyek.",
-        "Memberikan gambaran ringkas yang mudah dipahami mengenai hasil pekerjaan di setiap bulan.",
-    ]:
-        doc.add_paragraph(t, style="List Bullet")
-    doc.add_heading("1.3  Ruang Lingkup", level=2)
-    doc.add_paragraph("Laporan ini mencakup seluruh kegiatan pengembangan sistem yang dilaksanakan pada periode {{ periode }}, meliputi:")
-
-    # --- BAB II RINGKASAN ---
-    doc.add_heading("BAB II  RINGKASAN", level=1)
-    doc.add_paragraph("Berikut adalah ringkasan kegiatan yang telah dilaksanakan selama periode {{ periode }}:")
-
-    # --- BAB III LAPORAN BULANAN ---
-    doc.add_heading("BAB III  LAPORAN BULANAN", level=1)
-    doc.add_paragraph(
-        "Berikut adalah rincian kegiatan yang dilaksanakan setiap bulan selama periode pelaporan. "
-        "Sesuai dengan kerangka laporan bulanan, rincian aktivitas disajikan dalam tabel berikut."
-    )
-    doc.add_heading("{{ periode }}", level=2)
-    doc.add_heading("Daftar Aktivitas", level=3)
-
-    # Tabel aktivitas 2 kolom. Header saja — baris data diisi MANUAL oleh render_docx().
-    table = doc.add_table(rows=1, cols=2)
-    table.style = "Table Grid"
-    table.rows[0].cells[0].text = "Project"
-    table.rows[0].cells[1].text = "Aktivitas"
-
-    doc.add_paragraph()
-    # Rangkuman: 1 paragraf narasi. Gabung label+placeholder di 1 run agar
-    # DocxTemplate render dengan benar (placeholder di run kedua tidak ter-render).
-    doc.add_paragraph("Rangkuman: {{ rangkumanNarasi }}")
-
-    # --- BAB IV PENUTUP ---
-    doc.add_heading("BAB IV  PENUTUP", level=1)
-    doc.add_heading("4.1  Ringkasan", level=2)
-    # Paragraf pembuka + bullet per proyek diisi MANUAL oleh _fill_ringkasan_penutup.
-    # Anchor: heading "4.1  Ringkasan" — _fill_ringkasan_penutup cari ini lalu
-    # sisipkan paragraf pembuka + bullet setelahnya.
-    doc.add_paragraph("{{ ringkasanPenutupPembuka }}")
-
-    # --- Tanda tangan (tabel 3x3) ---
-    doc.add_paragraph()
-    ttd = doc.add_table(rows=3, cols=3)
-    ttd.alignment = WD_TABLE_ALIGNMENT.CENTER
-    kiri = ttd.rows[0].cells[0]
-    kiri.paragraphs[0].add_run("Kepala Instalasi Electronic Data Processing\n").bold = True
-    kiri.paragraphs[0].add_run("{{ instansi }}")
-    kanan = ttd.rows[0].cells[2]
-    kanan.paragraphs[0].add_run("Pekanbaru, {{ tanggal_ttd }}\n").bold = True
-    kanan.paragraphs[0].add_run("PROGRAMMER")
-    kiri_bawah = ttd.rows[2].cells[0]
-    kiri_bawah.paragraphs[0].add_run("{{ nama_kepala }}\n").bold = True
-    kiri_bawah.paragraphs[0].add_run("NIP. {{ nip_kepala }}")
-    kanan_bawah = ttd.rows[2].cells[2]
-    kanan_bawah.paragraphs[0].add_run("{{ nama }}").bold = True
 
     doc.save(str(path))

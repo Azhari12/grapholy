@@ -52,6 +52,9 @@ grapholy/
 
 ## Template dokumen
 - `apps/docgen/templates/rsud.docx` = **file statis** (tidak auto-generate). User boleh edit di Word.
+  Build ulang dari nol (menimpa!): `cd apps/docgen && .venv/Scripts/python.exe src/rsud_template.py`.
+  Konten list disisipkan di paragraf marker `[[RUANG_LINGKUP]]`, `[[RINGKASAN_PROJECT]]`, `[[RINGKASAN_PENUTUP]]`;
+  tabel dikenali dari header (`Jumlah Aktivitas`, `Aktivitas`). Styling bersama di `src/docx_style.py`.
 - `apps/docgen/templates/default.docx` = auto-generate kalau absent.
 - Placeholder camelCase (`{{ rangkumanNarasi }}`, `{{ latarBelakang }}`) — snake_case bermasalah di DocxTemplate run kedua.
 - Bagian list (ruang lingkup, ringkasan per project, tabel aktivitas, ringkasan penutup) diisi MANUAL oleh Python setelah render (loop docxtpl tidak reliable).
